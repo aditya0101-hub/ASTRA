@@ -1,0 +1,335 @@
+/* ══════════════════════════════════════════════════════════════════════════
+   dashboard/styles.css — Dark theme
+   ══════════════════════════════════════════════════════════════════════════
+   Covers Streamlit's own generated UI chrome (app background, sidebar,
+   buttons, metrics, tabs, alerts, dataframes, expanders, progress bars).
+   Works together with the dark-theme colours used in run_dashboard.py's
+   inline HTML — both share the same palette so the whole app reads as one
+   consistent dark theme.
+
+   Palette
+   -------
+   Deepest background   #0b1710
+   Card / panel bg       #152a1d
+   Card bg (alt)          #1c3626
+   Border / divider       #2f5540
+   Primary text (bright)  #eef7f0
+   Secondary text         #a8c9b4
+   Highlight green        #00e676
+   Highlight red          #ff5252
+   Highlight amber        #ffab40
+   Highlight blue         #40c4ff
+   ══════════════════════════════════════════════════════════════════════════ */
+
+/* ── App background ──────────────────────────────────────────────────────── */
+.stApp {
+    background-color: #0c200b;
+    color: #eef7f0;
+}
+
+[data-testid="stHeader"] {
+    background-color: #111111;
+    border-bottom: 1px solid #2f5540;
+}
+
+[data-testid="stToolbar"] {
+    background-color: transparent;
+}
+
+/* ── Sidebar ──────────────────────────────────────────────────────────────── */
+[data-testid="stSidebar"] {
+    background-color: #0f1f17;
+    border-right: 1px solid #2f5540;
+}
+[data-testid="stSidebar"] * {
+    color: #eef7f0 !important;
+}
+
+/* ── Default text elements ───────────────────────────────────────────────── */
+.stApp p, .stApp span, .stApp div, .stApp label,
+.stApp li, .stApp td, .stApp th {
+    color: #eef7f0;
+}
+
+h1, h2, h3, h4, h5, h6 {
+    color: #00e676 !important;
+    font-weight: 700;
+}
+
+.section-header {
+    color: #00e676 !important;
+    font-weight: 700;
+    border-bottom: 2px solid #2f5540;
+    padding-bottom: 6px;
+    margin-top: 1.2rem;
+}
+
+a, a:visited {
+    color: #40c4ff;
+}
+a:hover {
+    color: #69d4ff;
+}
+
+hr {
+    border-color: #2f5540 !important;
+}
+
+/* ── Buttons ──────────────────────────────────────────────────────────────── */
+.stButton > button, .stDownloadButton > button {
+    background-color: #152a1d;
+    color: #eef7f0;
+    border: 1px solid #00e676;
+    border-radius: 8px;
+    font-weight: 600;
+    transition: all 0.15s ease;
+}
+.stButton > button:hover, .stDownloadButton > button:hover {
+    background-color: #00e676;
+    color: #0b1710;
+    border-color: #00e676;
+}
+.stButton > button:active, .stDownloadButton > button:active {
+    background-color: #00c766;
+}
+
+/* Primary / form-submit buttons */
+.stButton > button[kind="primary"] {
+    background-color: #00e676;
+    color: #0b1710;
+    border: none;
+}
+.stButton > button[kind="primary"]:hover {
+    background-color: #00c766;
+}
+
+/* ── Metrics (st.metric) ─────────────────────────────────────────────────── */
+[data-testid="stMetric"] {
+    background-color: #152a1d;
+    border: 1px solid #2f5540;
+    border-radius: 10px;
+    padding: 14px 16px;
+}
+[data-testid="stMetricValue"] {
+    color: #00e676 !important;
+    font-weight: 800;
+}
+[data-testid="stMetricLabel"] {
+    color: #a8c9b4 !important;
+}
+[data-testid="stMetricDelta"] {
+    color: #40c4ff !important;
+}
+
+/* ── Tabs ─────────────────────────────────────────────────────────────────── */
+.stTabs [data-baseweb="tab-list"] {
+    background-color: #0f1f17;
+    border-radius: 8px;
+    gap: 4px;
+    padding: 4px;
+}
+.stTabs [data-baseweb="tab"] {
+    color: #a8c9b4;
+    border-radius: 6px;
+}
+.stTabs [aria-selected="true"] {
+    background-color: #152a1d;
+    color: #00e676 !important;
+    font-weight: 700;
+}
+.stTabs [data-baseweb="tab-highlight"] {
+    background-color: #00e676;
+}
+.stTabs [data-baseweb="tab-border"] {
+    background-color: #2f5540;
+}
+
+/* ── Alerts (st.success / st.warning / st.error / st.info) ──────────────── */
+[data-testid="stAlertContainer"], .stAlert {
+    border-radius: 8px;
+    border-width: 1px;
+    border-style: solid;
+}
+div[data-baseweb="notification"][kind="positive"],
+.stSuccess {
+    background-color: #152a1d !important;
+    border-color: #00e676 !important;
+    color: #eef7f0 !important;
+}
+div[data-baseweb="notification"][kind="warning"],
+.stWarning {
+    background-color: #3d2e0f !important;
+    border-color: #ffab40 !important;
+    color: #eef7f0 !important;
+}
+div[data-baseweb="notification"][kind="negative"],
+.stError {
+    background-color: #3d1618 !important;
+    border-color: #ff5252 !important;
+    color: #eef7f0 !important;
+}
+div[data-baseweb="notification"][kind="info"],
+.stInfo {
+    background-color: #10293a !important;
+    border-color: #40c4ff !important;
+    color: #eef7f0 !important;
+}
+
+/* ── Expanders ────────────────────────────────────────────────────────────── */
+[data-testid="stExpander"] {
+    background-color: #152a1d;
+    border: 1px solid #2f5540;
+    border-radius: 8px;
+}
+[data-testid="stExpander"] summary {
+    color: #00e676;
+    font-weight: 600;
+}
+
+/* ── Progress bar ─────────────────────────────────────────────────────────── */
+[data-testid="stProgress"] > div > div {
+    background-color: #2f5540;
+}
+[data-testid="stProgress"] > div > div > div {
+    background-color: #00e676;
+}
+
+/* ── Dataframes / tables ──────────────────────────────────────────────────── */
+[data-testid="stDataFrame"], [data-testid="stTable"] {
+    background-color: #152a1d;
+    border: 1px solid #2f5540;
+    border-radius: 8px;
+}
+[data-testid="stDataFrame"] * {
+    color: #eef7f0 !important;
+}
+
+/* ── File uploader ────────────────────────────────────────────────────────── */
+[data-testid="stFileUploaderDropzone"] {
+    background-color: #152a1d;
+    border: 2px dashed #2f5540;
+    border-radius: 10px;
+}
+[data-testid="stFileUploaderDropzone"]:hover {
+    border-color: #00e676;
+}
+[data-testid="stFileUploaderDropzoneInstructions"] * {
+    color: #a8c9b4 !important;
+}
+
+/* ── Select boxes / inputs ────────────────────────────────────────────────── */
+[data-baseweb="select"] > div,
+[data-baseweb="input"] > div,
+.stTextInput > div > div,
+.stNumberInput > div > div {
+    background-color: #152a1d !important;
+    border-color: #2f5540 !important;
+    color: #eef7f0 !important;
+}
+
+/* The wrapper div's `color` above doesn't reliably reach the actual
+   <input> element's typed/placeholder text — BaseWeb sets its own color
+   directly on the input, which wins over an inherited value. Target the
+   input itself as broadly as possible: by Streamlit's older class names,
+   its newer data-testid attributes, and BaseWeb's own attributes — plus
+   the disabled/readonly state explicitly, since a pre-filled/read-only
+   field (e.g. Session Label showing the video filename) often gets a
+   SEPARATE, more muted colour from the browser/BaseWeb that a rule for
+   the enabled state alone won't touch. */
+.stTextInput input,
+.stTextInput input:disabled,
+.stTextInput input[disabled],
+.stTextInput input[readonly],
+.stNumberInput input,
+.stNumberInput input:disabled,
+[data-testid="stTextInput"] input,
+[data-testid="stTextInputRootElement"] input,
+[data-testid="stNumberInput"] input,
+[data-baseweb="input"] input,
+[data-baseweb="input"] input:disabled,
+[data-baseweb="base-input"] input,
+[data-baseweb="base-input"] input:disabled {
+    color: #eef7f0 !important;
+    -webkit-text-fill-color: #eef7f0 !important;
+    opacity: 1 !important;
+}
+.stTextInput input::placeholder,
+.stNumberInput input::placeholder,
+[data-testid="stTextInput"] input::placeholder,
+[data-baseweb="input"] input::placeholder {
+    color: #6b8a78 !important;
+    -webkit-text-fill-color: #6b8a78 !important;
+    opacity: 1 !important;
+}
+
+/* ── Radio / checkbox labels ──────────────────────────────────────────────── */
+.stRadio label, .stCheckbox label {
+    color: #eef7f0 !important;
+}
+
+/* ── Code blocks ──────────────────────────────────────────────────────────── */
+.stCodeBlock, code {
+    background-color: #0f1f17 !important;
+    color: #7fe89a !important;
+}
+
+/* ── Scrollbar (Webkit) ───────────────────────────────────────────────────── */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: #0b1710; }
+::-webkit-scrollbar-thumb { background: #2f5540; border-radius: 5px; }
+::-webkit-scrollbar-thumb:hover { background: #3a6a4d; }
+
+/* ── Custom cards used in inline HTML throughout run_dashboard.py ──────────── */
+.drill-card {
+    background-color: #152a1d;
+    border: 1px solid #2f5540;
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin: 10px 0;
+}
+.metric-tile {
+    background-color: #152a1d;
+    border: 1px solid #2f5540;
+    border-radius: 10px;
+    padding: 12px;
+    text-align: center;
+}
+.metric-tile .metric-val {
+    color: #00e676;
+    font-weight: 800;
+    font-size: 1.6rem;
+}
+.metric-tile .metric-lbl {
+    color: #a8c9b4;
+    font-size: 0.78rem;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+
+.hero-banner {
+    background: linear-gradient(135deg, #0f1f17 0%, #152a1d 100%);
+    border: 1px solid #2f5540;
+    border-radius: 12px;
+    padding: 18px 24px;
+    margin-bottom: 1.2rem;
+    text-align: center;
+}
+.hero-title {
+    color: #00e676;
+    font-weight: 800;
+    font-size: 1.6rem;
+    letter-spacing: 1px;
+    margin: 0;
+    text-shadow: 0 0 18px rgba(0, 230, 118, 0.35);
+}
+
+.feedback-card {
+    background-color: #152a1d;
+    border-left: 4px solid #00e676;
+    border-radius: 0 8px 8px 0;
+    padding: 12px 16px;
+    margin: 10px 0;
+    color: #eef7f0;
+}
+
+

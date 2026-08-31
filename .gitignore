@@ -1,0 +1,64 @@
+# ============================================================
+# ASTRA — .gitignore
+# ============================================================
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+
+# ---- Virtual environment ----
+# Never commit this — it's huge and machine-specific. Anyone cloning the
+# repo recreates it from requirements.txt instead (see Guidelines.docx).
+drone_env/
+venv/
+env/
+
+# ---- Offline install packages ----
+# Large binary wheels used for offline installation — not source code,
+# and typically hundreds of MB to GB.
+offline_packages/
+packages/
+Installers/
+
+# ---- Session data ----
+# Screen recordings, controller CSV logs, and anything else under
+# data/sessions/ is generated OUTPUT from running ASTRA, not source code.
+# Individual videos can also exceed GitHub's 100MB hard file-size limit —
+# see the note below.
+data/sessions/
+data/*.mp4
+data/*.csv
+*.mp4
+*.avi
+*.mov
+
+# ---- Diagnostics / generated reports ----
+path_diagnostics.csv
+*_diagnostics.csv
+validation_report/
+*.log
+
+# ---- Streamlit ----
+.streamlit/secrets.toml
+
+# ---- IDE / editor ----
+.vscode/
+.idea/
+*.swp
+
+# ---- OS ----
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- Secrets ----
+.env
+*.key
+
+# ---- Build / misc ----
+build/
+dist/
+*.spec
