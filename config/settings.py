@@ -133,6 +133,241 @@ YAW_COORDINATION_YAW_ACTIVE_THRESHOLD  = 0.50  # yaw considered "steering" above
 YAW_COORDINATION_CEILING               = 0.10  # rate of compensatory frames for 1.0 penalty
 YAW_PENALTY_WEIGHTS = (0.30, 0.20, 0.30, 0.20)  # (oscillation, jerk, coordination, recovery) — sums to 1.0
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  ψ1 CONTROL SCORE  —  the constants that actually produce Control (/50)
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# The control score is computed by psi1.py following Doroftei et
+# al., "Quantitative Assessment of Drone Pilot Performance" (Preprints.org,
+# 2024) — see drone_performance.pdf at the project root, and that module's
+# docstring for the derivation. Short version:
+#
+#   ∇v  = gradient of each stick signal            (eq. 6: measure the
+#                                                    gradient, not the
+#                                                    magnitude)
+#   D   = Σ_k w_k |ẋ_{i−k} − ẋ_i|  over a history window
+#                                                   (eq. 3: ϕt's denominator)
+#   S_a = 1 / (1 + (D/D_ref)^p)                     (eq. 7's bounding idiom)
+#   S   = Π S_a^{w_a}                               (eq. 6 is multiplicative)
+#   Control = SCORE_CONTROL_MAX × S
+#
+# EVERYTHING ABOVE THIS BLOCK (the *_OSCILLATION_*, *_JERK_*, *_RECOVERY_*,
+# *_PENALTY_WEIGHTS constants) NO LONGER AFFECTS THE CONTROL SCORE. Those
+# metrics are still computed and reported as descriptive diagnostics in the
+# feedback text and the mistake log, and the same helpers still drive
+# Training Mode's live drill scoring via signal_utils.py — which is why they
+# have not been deleted. But the number on the dashboard comes from the
+# constants below and only these.
+
+PSI1_HISTORY_WINDOW = 18
+# n in eq. (3) — how many past samples the current rate is compared against.
+# 18 samples at CONTROLLER_SAMPLE_HZ = 60 Hz is 0.30 s of memory, chosen to
+# match the paper's own effective timescale: §5.1.2 averages 100 samples at
+# 300 Hz, i.e. ~0.33 s. Long enough to span a deliberate control input and
+# judge whether it was made smoothly; short enough not to blur one corner
+# into the next. If CONTROLLER_SAMPLE_HZ changes, rescale this to keep the
+# window near 0.3 s — it is a duration, not a sample count.
+
+PSI1_RECENCY_EXPONENT = 1.0
+# Weight on lag k is 1/k^exponent, normalised. The paper's PRINTED eq. (3)
+# uses a constant 1/(i−n) factor (a uniform mean) while its PROSE says the
+# differences are "weighted by recency" — the two disagree. 0.0 reproduces
+# the printed formula exactly; 1.0 (default) implements the recency
+# weighting the prose describes, which is also the more defensible of the
+# two: what the pilot did 0.3 s ago is less relevant to the current input
+# than what they did 0.05 s ago.
+
+# ── Savitzky-Golay differentiation ─────────────────────────────────────────
+# Velocity, acceleration and jerk all come off ONE local least-squares
+# polynomial fit (scipy.signal.savgol_filter, deriv=1/2/3), rather than from
+# a moving average followed by np.gradient. Smoothing and differentiation as
+# two separate steps stack two approximations: the average flattens the very
+# peaks that distinguish a decisive input from a twitchy one, and the
+# subsequent difference re-amplifies whatever noise the average left, with a
+# gain rising as f, f² and f³ for the three derivatives. One fitted model
+# does both at once and preserves peak shape. See control_derivatives() in
+# psi1.py for the full argument.
+#
+# APPLIES TO CONTROL SCORING ONLY. Path scoring's sky_ratio reversal
+# analysis (core/scoring.py) and Training Mode's live drill scoring
+# (signal_utils.py) keep their own differencing and are deliberately
+# untouched — they are separately calibrated against their own thresholds.
+
+PSI1_SAVGOL_WINDOW = 9
+# Samples per polynomial fit. Must be ODD and greater than PSI1_SAVGOL_
+# POLYORDER; psi1.py shrinks it for short logs rather than raising.
+#
+# SIZED TO REMOVE SENSOR NOISE AND NOTHING ELSE. A pilot's genuinely jerky
+# input is the signal being scored — smoothing it away would flatter exactly
+# the pilots ψ1 exists to catch. Schafer's cutoff approximation for a
+# Savitzky-Golay filter (2011, IEEE Sig. Proc. Mag.):
+#
+#     f_c ≈ (polyorder + 1) / (3.2 · window − 4.6)      cycles/sample
+#
+# At window 9, polyorder 3, 60 Hz:  f_c ≈ 4/24.2 ≈ 0.165 → ~9.9 Hz.
+#
+# Measured velocity gain against an ideal differentiator (swept sinusoid,
+# interior samples):
+#
+#     1 Hz 100%    5 Hz  96%    8 Hz  78%   12 Hz  31%   20 Hz  11%
+#     3 Hz  99%    6 Hz  92%   10 Hz  56%   15 Hz   2%   25 Hz   7%
+#
+# A thumb cannot drive a stick much past 5–8 Hz, so deliberate input —
+# including the 4–6 Hz correction chatter that marks a novice — passes at
+# 92% or better, while quantisation and ADC noise above 15 Hz is gone. That
+# is the design goal: remove the noise, keep the jerky input.
+#
+# 9 samples is 150 ms, half of PSI1_HISTORY_WINDOW, so the smoother cannot
+# blur the 0.3 s structure eq. (3) measures.
+#
+# Recompute f_c before changing this. Past about 13 samples (~6.5 Hz cutoff)
+# the filter starts erasing real pilot input, and good and bad pilots
+# converge — the exact failure this scoring exists to avoid.
+
+PSI1_SAVGOL_POLYORDER = 3
+# Degree of the fitted polynomial. Must be ≥ the highest derivative taken
+# (3 here) or that derivative comes back identically zero.
+#
+# Measured, not assumed:
+#   - polyorder 4 gives an IDENTICAL interior result to 3 for deriv=1 and
+#     deriv=3 (a standard Savitzky-Golay pairing property). It changes only
+#     the acceleration, and is otherwise free.
+#   - polyorder 5 widens the velocity passband (100% at 6 Hz, 94% at 10 Hz)
+#     but nearly DOUBLES noise on the velocity the score depends on (RMS
+#     0.155 vs 0.081 on identical white noise) and multiplies jerk noise by
+#     5.6×.
+#
+# Cubic is the right default for a filter whose primary output is a scored
+# velocity. Against an analytic 2 Hz sinusoid it reproduces velocity to
+# 0.12% and jerk to 4.4%.
+
+PSI1_SHARPNESS = 1.5
+# The exponent p in S = 1/(1 + (D/D_ref)^p). p = 1.0 is eq. (7) literally.
+# Above 1.0 steepens the curve around D_ref without moving the half-score
+# point, which widens the gap between expert and novice scores. This is the
+# ONLY knob that controls score spread — D_ref slides the midpoint but
+# cannot change the contrast. PROVISIONAL: raise it if skilled and unskilled
+# pilots score too close together, lower it if the scale feels all-or-nothing.
+
+# ── Reference roughness per axis — the D at which that axis scores 0.5 ──────
+#
+# ⚠ PROVISIONAL — NOT YET CALIBRATED AGAINST REAL FOOTAGE.
+#
+# These are first-principles estimates in deflection-units per second, from
+# the rates a stick physically moves at during typical flight. They are NOT
+# measurements, and they are the single biggest source of uncertainty in the
+# control score. Derive real ones by running:
+#
+#     python scripts/calibrate_psi1.py --logs <dir of controller CSVs>
+#
+# over logs from pilots of known skill, and follow the reference values it
+# prints. Do not hand-tune these one session at a time — that is how the
+# previous implementation ended up with three threshold pairs per axis, each
+# fitted to a different log.
+#
+# The ordering between axes is the deliberate part and should survive
+# recalibration: throttle and yaw get the tightest references because
+# experts hold both nearly still, while roll and pitch legitimately move a
+# great deal on a race line and must not be penalised for doing so.
+#
+# One caveat when you do calibrate. Differentiating amplifies
+# high-frequency content, so on an axis a good pilot barely touches (yaw,
+# usually) much of the measured roughness is transmitter noise rather than
+# pilot input. That is absorbed correctly here — the noise lands on every
+# log from the same hardware equally and ends up inside the measured D_ref
+# — but it means these values are specific to the transmitter class they
+# were measured on, and a surprisingly high skilled-group roughness on a
+# quiet axis is usually noise, not bad flying. See analyse_axis() in
+# psi1.py.
+PSI1_REFERENCE_ROUGHNESS = {
+    "throttle": 0.90,   # cruise throttle should be near-motionless
+    "roll":     1.80,   # loosest — roll is the primary steering axis
+    "pitch":    1.60,   # active speed control is legitimate technique
+    "yaw":      1.10,   # experts yaw sparingly; frequent yaw is a bad habit
+}
+
+# ── Axis exponents for the multiplicative combination (must sum to 1.0) ────
+# These are the w_a in S = Π S_a^{w_a}. They carry over unchanged from the
+# previous implementation's axis weighting, which was validated against real
+# pilots — the combination rule changed, the relative importance of the four
+# axes did not. Because the combination is multiplicative, an axis with a
+# small exponent still cannot be ignored: a yaw score near zero pulls the
+# total down even at w = 0.10.
+PSI1_AXIS_WEIGHTS = {
+    "throttle": 0.40,   # dominant consistency signal
+    "roll":     0.30,   # gate accuracy and cornering
+    "pitch":    0.20,   # porpoising
+    "yaw":      0.10,   # minor corrective input
+}
+
+PSI1_YAW_COORDINATION_WEIGHT = 0.15
+# ASTRA extension, outside the paper. ψ1 treats every signal independently
+# and so structurally cannot see a CROSS-axis fault. Yaw-steering instead of
+# roll-steering is the classic FPV beginner signature and is invisible to a
+# per-axis smoothness measure — the yaw input itself can be perfectly smooth
+# and still be the wrong input. Applied as a multiplier on the yaw axis
+# score: S_yaw ×= (1 − weight × coordination_penalty). Set to 0.0 for a
+# strictly paper-faithful score. Detection thresholds are the
+# YAW_COORDINATION_* constants above.
+
+PSI1_TARGET_SMOOTHNESS = 0.85
+# The per-axis score coaching feedback tells a pilot to aim for. Used only
+# to turn an axis score back into a concrete roughness target via
+# psi1.roughness_for_score(), so advice reads "roll roughness 1.42, aim for
+# under 0.55" rather than quoting an invented round number. Because it is
+# derived from D_ref and PSI1_SHARPNESS, the target moves automatically
+# whenever those are recalibrated — it can never drift out of step with the
+# score the way a hardcoded target would.
+
+# ── Data-quality gate ──────────────────────────────────────────────────────
+# A stick that is not moving has, trivially, a perfectly consistent rate of
+# change — so a broken channel does not merely fail to score under ψ1, it
+# scores NEAR-PERFECT, and the multiplicative combination then feeds that
+# straight into the total.
+#
+# Found in a real log: one pilot's roll channel had a dead positive half
+# (0 positive samples in 9913, 56% pinned at exactly 0.000, one 29-second
+# frozen stretch) while still reaching −0.44 negative. It scored 0.986
+# smoothness. See axis_quality() in psi1.py.
+#
+# These flag unambiguous HARDWARE faults only, never sparing use of an axis
+# — an expert who barely touches yaw is flying well, and that score is real
+# information worth keeping.
+
+PSI1_QUALITY_DEAD_STD = 0.005
+# Active-flight standard deviation below which an axis is treated as dead
+# (disconnected or unmapped channel). Both real logs sit at 0.136–0.300, so
+# this is two orders of magnitude below any genuine signal.
+
+PSI1_QUALITY_DEADBAND = 0.02
+# |deflection| above this counts as the stick being "used" in that
+# direction. Just above transmitter centre-noise, so a resting thumb does
+# not register as deflection.
+
+PSI1_QUALITY_MIN_USED = 0.10
+# An axis must be deflected on at least this share of active flight before
+# the one-sided test will judge it. Below this the axis is barely used, and
+# barely-used is not evidence of a fault — that is what a good pilot's yaw
+# looks like.
+
+PSI1_QUALITY_MIN_MINORITY = 0.02
+# Of the deflection an axis does show, at least this share must be in the
+# minority direction, or the channel is treated as faulty. Measured across
+# both real logs: the broken axis scored 0.0%, the lowest healthy axis
+# 16.9%. The 2% default sits in a wide empty gap rather than on a boundary.
+#
+# Applies to roll/pitch/yaw only. Throttle is normalised to 0…1 by
+# load_controller_csv() and is therefore one-sided BY CONSTRUCTION — it is
+# passed bipolar=False and skips this test, or every log ever recorded
+# would be flagged.
+
+PSI1_MIN_ACTIVE_SAMPLES = 60
+# Below this many active-flight samples (1 s at 60 Hz) an axis has not been
+# observed long enough to judge, and analyse_axis() reports it unreliable.
+# Such an axis is dropped from the combination rather than scored — see
+# _compute_penalties() in controller/features.py. Scoring an unobserved axis
+# as either 0 or 1 would be a fabrication in one direction or the other.
+
 # ── Training Mode — live drill trainer ──────────────────────────────────────
 # Screen/model coordinates are normalised -1.0..+1.0 in both axes (0,0 =
 # centre of the drill window), independent of actual pixel window size —

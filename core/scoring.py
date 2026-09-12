@@ -39,7 +39,12 @@ from config.settings import (
     PITCH_OSCILLATION_CEILING, PITCH_JERK_CEILING,
     YAW_OSCILLATION_CEILING, YAW_JERK_CEILING,
     CONTROLLER_SAMPLE_HZ,
+    PSI1_SHARPNESS, PSI1_TARGET_SMOOTHNESS, PSI1_YAW_COORDINATION_WEIGHT,
 )
+# The control-score explainers below re-use psi1's own bounding curve rather
+# than re-deriving it, so a coaching target can never drift from the formula
+# that produced the score it is explaining.
+from psi1 import bounded_score, roughness_for_score
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -460,10 +465,17 @@ def compute_scores(frames: List[FrameData],
     stats.lap_time_score = score_lap_time(frames)
 
     # ── Control score (0-50 pts) ──────────────────────────────────────────────
-    # Score is computed purely from controller stick data using the
-    # quadratic weighted formula with tightened sensitivity thresholds.
-    # No video quality factor is applied — reliability of the score
-    # depends on the sensitivity of the penalty thresholds in _compute_penalties.
+    # With a controller CSV: computed purely from stick data by the ψ1
+    # methodology (psi1.py / controller/features.py, after Doroftei et al.
+    # eq. 6 and eq. 3) — the smoothness of each stick's RATE of change,
+    # combined multiplicatively across the four axes. No video quality factor
+    # is applied.
+    #
+    # Without a CSV: there are no control signals to measure, so ψ1 cannot
+    # run at all and the video proxy below is used instead. That branch is a
+    # fallback, not a second opinion — it estimates control quality from
+    # image cues rather than measuring it, and control_source records which
+    # of the two produced the number.
     if controller_df is not None:
         ctrl_ctrl = compute_controller_control_score(
             controller_df, crash_count=0)   # crash penalty applied once below
@@ -716,23 +728,65 @@ def compute_lap_scores(frames: List[FrameData],
 #  STICK INPUT ERROR DIAGNOSIS
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _axis_roughness_report(axis_key: str, detail: dict) -> Tuple[float, float, float]:
+    """
+    Pull an axis's ψ1 numbers out of the cached control-score detail:
+    (measured roughness, roughness target, score cost).
+
+    `cost` is how much score that roughness actually removed from the axis
+    — 1 − S_a — so it can be compared against other sources of loss on the
+    same axis (yaw's coordination penalty) on a like-for-like basis.
+    """
+    key    = axis_key.lower()
+    rough  = float(detail.get(f"{key}_roughness", 0.0))
+    ref    = float((detail.get("roughness_ref") or {}).get(key, 0.0))
+    target = roughness_for_score(PSI1_TARGET_SMOOTHNESS, ref, PSI1_SHARPNESS)
+    cost   = 1.0 - bounded_score(rough, ref, PSI1_SHARPNESS) if ref > 0 else 0.0
+    return rough, target, cost
+
+
 def _dominant_axis_issue(axis_key: str, detail: dict) -> Tuple[str, str, str]:
     """
-    Identifies WHICH sub-metric (oscillation / jerk / recovery / yaw
-    coordination) is the dominant contributor to a given axis's penalty,
-    using the SAME numbers cached from compute_controller_control_score()
-    that actually produced the control score — so this can never point at
-    a different problem than the one the score is penalising.
+    Explains an axis's penalty using the SAME numbers cached from
+    compute_controller_control_score() that actually produced the control
+    score — so this can never point at a different problem than the one the
+    score is penalising.
 
-    Each sub-metric is expressed as a fraction of its own calibrated
-    ceiling (ROLL_OSCILLATION_CEILING etc. — the same thresholds
-    controller/features.py uses), so they're comparable to each other
-    even though they're on different raw scales. Recovery/coordination
-    are already 0-1 penalties, so no ceiling division is needed for them.
+    WHAT DRIVES THE SCORE is ψ1 control-rate roughness (see
+    psi1.py), and that is what gets quoted: the pilot's measured
+    roughness against a target derived from the very constants that scored
+    them. The target is computed, never hardcoded, so it stays in step if
+    PSI1_REFERENCE_ROUGHNESS or PSI1_SHARPNESS are recalibrated.
+
+    WHAT NAMES THE MECHANISM is the descriptive oscillation / jerk /
+    recovery breakdown. Those no longer score anything, but they still
+    describe the same stick signal, and they answer the question the
+    roughness figure alone cannot: rough IN WHAT WAY. A pilot can act on
+    "too many quick direction changes"; they cannot act on "roughness 1.4".
+    Each is compared as a fraction of its own calibrated ceiling so the
+    three are commensurable despite being on different raw scales.
+
+    Yaw is the exception: its coordination penalty is a genuine, separate
+    source of score loss, so it competes with roughness on cost rather than
+    being one more texture descriptor.
 
     Returns (mechanism_name, crisp_value_string, crisp_target_string).
     """
     key = axis_key.lower()
+    rough, target, rough_cost = _axis_roughness_report(key, detail)
+    value_str  = f"control-rate roughness {rough:.2f}"
+    target_str = f"under {target:.2f}"
+
+    # Yaw only: is the coordination fault costing more score than the
+    # roughness is? Both are expressed as score lost off this axis, so the
+    # comparison is meaningful rather than a units mix-up.
+    if key == "yaw":
+        coord      = float(detail.get("yaw_coordination_penalty", 0.0))
+        coord_cost = PSI1_YAW_COORDINATION_WEIGHT * coord
+        if coord_cost > rough_cost:
+            return ("coordination",
+                    f"yaw-instead-of-roll rate {coord:.2f}", "under 0.10")
+
     pct_field = {"roll": "extreme_roll_pct", "pitch": "pitch_spike_pct",
                  "yaw": "large_yaw_pct"}[key]
     osc  = detail.get(pct_field, 0.0) / 100.0
@@ -745,23 +799,22 @@ def _dominant_axis_issue(axis_key: str, detail: dict) -> Tuple[str, str, str]:
         "yaw":   (YAW_OSCILLATION_CEILING, YAW_JERK_CEILING),
     }[key]
 
-    candidates = [
-        ("oscillation", osc / osc_ceil if osc_ceil else 0.0,
-         f"{osc*100:.1f}% direction-reversal rate", f"under {osc_ceil*100:.0f}%"),
-        ("jerk", jerk / jerk_ceil if jerk_ceil else 0.0,
-         f"jerk {jerk:.3f}", f"under {jerk_ceil:.2f}"),
-        ("recovery", rec, f"recovery penalty {rec:.2f}", "under 0.15"),
+    textures = [
+        ("oscillation", osc / osc_ceil if osc_ceil else 0.0),
+        ("jerk",        jerk / jerk_ceil if jerk_ceil else 0.0),
+        ("recovery",    rec),
     ]
-    if key == "yaw":
-        coord = detail.get("yaw_coordination_penalty", 0.0)
-        candidates.append(("coordination", coord,
-                           f"yaw-instead-of-roll rate {coord:.2f}", "under 0.10"))
+    name, strength = max(textures, key=lambda c: c[1])
+    # Nothing stands out — say "rough" plainly rather than naming a
+    # mechanism the numbers do not actually support.
+    if strength < 0.25:
+        name = "roughness"
 
-    name, _, value_str, target_str = max(candidates, key=lambda c: c[1])
     return name, value_str, target_str
 
 
 _MECHANISM_PLAIN: Dict[str, str] = {
+    "roughness":    "stick rate keeps changing unpredictably",
     "oscillation":  "too many quick direction changes",
     "jerk":         "inputs are too abrupt",
     "recovery":     "slow to settle after corrections",
@@ -791,24 +844,37 @@ def detect_stick_input_errors(controller_df, stats: SessionStats = None) -> dict
     df    = controller_df
     total = max(len(df), 1)
     errors = {}
-    active = df["throttle"].abs() > 0.25
     detail = (getattr(stats, "_axis_detail_cache", None) or {}) if stats else {}
 
-    # ── 1. THROTTLE INSTABILITY — same Holt residual that drives the score ────
-    # Uses the exact avg_thr_std cached from compute_controller_control_score(),
-    # not a separately-computed rolling std — this can never disagree with
-    # why the control score's throttle component is what it is.
-    thr_std = detail.get("avg_thr_std")
-    if thr_std is None:
-        thr_std = (float(df.loc[active, "throttle"].rolling(30, min_periods=1)
-                          .std().mean()) if active.sum() > 30 else 0.30)
-    sev = ("severe"   if thr_std > 0.030 else
-           "moderate" if thr_std > 0.015 else
-           "mild"     if thr_std > 0.005 else "none")
+    # ── 1. THROTTLE INSTABILITY — the ψ1 roughness that drives the score ──────
+    # Uses the exact throttle roughness cached from
+    # compute_controller_control_score(), so this can never disagree with why
+    # the control score's throttle component is what it is.
+    #
+    # Severity comes from the ratio to that axis's own reference roughness
+    # rather than from absolute cut-offs. That matters: D_ref is the one
+    # constant recalibration moves, and expressing the bands as multiples of
+    # it means they follow automatically instead of silently going stale —
+    # which is exactly how the old absolute 0.030/0.015/0.005 thresholds
+    # ended up meaning something different from the score they described.
+    thr_rough, thr_target, _ = _axis_roughness_report("throttle", detail)
+    thr_ref = float((detail.get("roughness_ref") or {}).get("throttle", 0.0))
+
+    if thr_ref > 0:
+        ratio = thr_rough / thr_ref
+        sev = ("severe"   if ratio > 1.50 else
+               "moderate" if ratio > 0.80 else
+               "mild"     if ratio > 0.40 else "none")
+    else:
+        # No cached ψ1 numbers (a video-only session). Say nothing rather
+        # than guessing from a differently-scaled fallback statistic.
+        sev = "none"
+
     errors["throttle_instability"] = {
         "severity": sev,
-        "value":    round(thr_std, 4),
-        "finding":  "Throttle keeps drifting instead of holding a steady cruise.",
+        "value":    round(thr_rough, 4),
+        "finding":  (f"Throttle keeps drifting instead of holding a steady cruise "
+                     f"— rate roughness {thr_rough:.2f}, target under {thr_target:.2f}."),
         "actions": {
             "Throttle": "Hold throttle still for 3s on every straight — no touching until the turn. "
                         "Recommended: Throttle Drill in Training Mode.",
@@ -1248,10 +1314,14 @@ def recommend_drills(stats: SessionStats, gate_scores: Dict) -> List[Tuple[str, 
         plain score mention if the detailed sub-metrics aren't cached
         (e.g. video-only sessions with no controller CSV)."""
         if axis == "throttle":
-            val = detail.get("avg_thr_std")
-            return (f"Throttle residual {val:.4f} (target <0.003)."
-                    if val is not None else
-                    f"Throttle score {axis_scores['throttle']:.2f}.")
+            # Throttle has no oscillation/jerk texture worth naming (it is a
+            # one-directional axis a pilot holds, not one they steer with),
+            # so quote the ψ1 roughness and its computed target directly.
+            if detail.get("roughness_ref"):
+                rough, target, _ = _axis_roughness_report("throttle", detail)
+                return (f"Throttle: control-rate roughness {rough:.2f} "
+                        f"(target under {target:.2f}).")
+            return f"Throttle score {axis_scores['throttle']:.2f}."
         if detail:
             _, val_str, target_str = _dominant_axis_issue(axis.capitalize(), detail)
             return f"{axis.capitalize()}: {val_str} (target {target_str})."

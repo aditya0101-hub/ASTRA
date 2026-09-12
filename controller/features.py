@@ -12,38 +12,56 @@ New in v3
 - generate_gate_contextual_feedback() — per-gate mistake list
 - analyse_lap_trends()         — improving / degrading / erratic / consistent
 
-New in v4 — control score redesign (roll / pitch / yaw)
----------------------------------------------------------
-Roll, pitch and yaw penalties previously measured "how often a fixed
-threshold was exceeded" (e.g. rate of frames where |roll| > 0.66). That
-rewards a pilot who flies badly for short bursts as long as most of the
-flight stays under the threshold — it measures rule-breaking, not flying
-quality. They are replaced with a continuous, quality-based composite of:
+New in v5 — control score rebuilt on the paper's ψ1 methodology
+---------------------------------------------------------------
+The control score now follows Doroftei et al., "Quantitative Assessment
+of Drone Pilot Performance" (Preprints.org 2024, ALPHONSE project) — see
+drone_performance.pdf at the project root. The mechanics live in
+psi1.py at the project root; that module's docstring carries the full derivation
+and the reasoning behind every departure from the paper. In outline:
 
-  1. Oscillation intensity — direction-reversal rate on the raw stick
-     signal (magnitude-floored to ignore sensor jitter), the same family
-     of signal already validated for vertical path accuracy on sky_ratio.
-  2. Jerk (smoothness) — mean |second derivative| of the stick signal,
-     catching abrupt-but-non-reversing motion that oscillation misses.
-  3. Recovery behaviour — after a stick-rate spike, how many frames it
-     takes to settle back under a stable-rate band. Slow/overshooting
-     recovery is penalised even if the pilot rarely crosses a hard limit.
-  4. Stick coordination (yaw only) — rate of frames where yaw is doing
-     the steering work roll should be doing (yaw high, roll near-neutral),
-     the "yaw-steering instead of roll-steering" bad-habit signature.
+    ∇v  = gradient of each stick signal        eq. (6) — "it is not really
+                                                their magnitude which is of
+                                                importance, but more their
+                                                smoothness"
+    D   = Σ_k w_k |ẋ_{i−k} − ẋ_i|              eq. (3) — ϕt's denominator:
+                                                current rate vs. the n most
+                                                recent rates, recency-weighted
+    S_a = 1 / (1 + (D/D_ref)^p)                eq. (7)'s bounding idiom
+    S   = Π S_a^{w_a}                          eq. (6) is multiplicative
+    Control = SCORE_CONTROL_MAX × S
 
-NOTE: Holt-residual smoothing (used for throttle) was deliberately NOT
-reused for roll/pitch here — that approach previously produced false
-positives on vertical path accuracy (sky_ratio) because it flags
-intentional maneuvers (e.g. cornering) as noise. Oscillation-intensity
-avoids that trap since it targets direction *reversals*, not magnitude.
+WHAT THIS FIXES relative to v4
+  - v4 measured four different things per axis (oscillation rate, jerk,
+    recovery, coordination) and blended them with weights, needing a
+    floor AND a ceiling per sub-metric — around a dozen fitted constants
+    per axis, each one tuned against whichever log was to hand at the
+    time. ψ1 needs ONE reference constant per axis, because it measures
+    one thing.
+  - v4's throttle path (Holt residual) and its roll/pitch/yaw path
+    (oscillation blend) were unrelated algorithms with incomparable
+    units, so "throttle 0.4" and "roll 0.4" did not mean the same thing.
+    All four axes now run through an identical measurement.
+  - v4 combined axes by weighted SUBTRACTION from 1.0, which dilutes a
+    catastrophic axis into a mild deduction. The paper's Π does not, and
+    neither does the geometric mean that replaces it.
+  - v4 sliced each axis to active-flight frames and THEN differentiated,
+    manufacturing a large false gradient at every idle/flying boundary.
+    The gradient is now taken on the whole signal and masked afterwards.
+
+The v4 oscillation / jerk / recovery metrics are still computed, and are
+still reported in the feedback text and the mistake log as descriptive
+diagnostics — they describe real properties of the stick signal and are
+useful for explaining a score. They no longer produce one. The same
+helpers also still back Training Mode's live drill scoring through
+signal_utils.py, which is the other reason they remain.
 """
 
 import pandas as pd
 import numpy as np
 import statistics
 from collections import defaultdict
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from core.data_models import FrameData, GateScore
 from signal_utils import (
@@ -69,7 +87,15 @@ from config.settings import (
     YAW_COORDINATION_CEILING,
     THROTTLE_LENIENCY_FACTOR, ROLL_LENIENCY_FACTOR,
     PITCH_LENIENCY_FACTOR, YAW_LENIENCY_FACTOR,
+    SCORE_CONTROL_MAX, CONTROLLER_SAMPLE_HZ,
+    PSI1_HISTORY_WINDOW, PSI1_RECENCY_EXPONENT,
+    PSI1_SAVGOL_WINDOW, PSI1_SAVGOL_POLYORDER,
+    PSI1_SHARPNESS, PSI1_REFERENCE_ROUGHNESS, PSI1_AXIS_WEIGHTS,
+    PSI1_YAW_COORDINATION_WEIGHT, PSI1_MIN_ACTIVE_SAMPLES,
+    PSI1_QUALITY_DEAD_STD, PSI1_QUALITY_DEADBAND,
+    PSI1_QUALITY_MIN_USED, PSI1_QUALITY_MIN_MINORITY,
 )
+from psi1 import analyse_axis as _psi1_axis, combine_axes as _psi1_combine
 
 
 REQUIRED_COLUMNS = {"timestamp_ms", "throttle", "roll", "pitch", "yaw"}
@@ -244,27 +270,40 @@ def _yaw_coordination_penalty(
 
 def _compute_penalties(df: pd.DataFrame) -> dict:
     """
-    Shared helper — computes the four normalised penalties (0-1) used by
-    BOTH compute_controller_control_score() and the four technique tile
-    functions.  Every tile and the control score are therefore guaranteed
-    to use identical raw metrics.
+    Shared helper — computes the four per-axis control penalties (0-1) used
+    by BOTH compute_controller_control_score() and the four technique tile
+    functions, so a tile and the score can never disagree about an axis.
 
-    Penalties
-    ---------
-    throttle_penalty : mean absolute residual from Holt-smoothed throttle
-                       (intentional ramps score ~0; pumping scores high)
-                       residual ≤ 0.003 → 0.0,  residual ≥ 0.080 → 1.0
+    THE PENALTIES  (these produce the control score)
+    ------------------------------------------------
+    throttle_penalty / roll_penalty / pitch_penalty / yaw_penalty
+        1 − S_a, where S_a is the ψ1 axis smoothness computed by
+        psi1.py: the recency-weighted deviation of the stick's
+        RATE OF CHANGE from its own recent history, bounded into (0,1] and
+        referenced against PSI1_REFERENCE_ROUGHNESS[axis].
 
-    roll_penalty / pitch_penalty / yaw_penalty (v4 — quality-based, not
-    threshold-exceedance-rate based):
-        weighted blend of oscillation-intensity + jerk + recovery-penalty
-        (yaw also includes a stick-coordination component). Each
-        sub-metric is 0-1 normalised via its own floor/ceiling, then
-        combined via the per-axis weights in config/settings.py. See the
-        module docstring ("New in v4") for the full rationale.
+        All four axes run through an identical measurement, so the four
+        numbers are directly comparable — which is what makes the radar
+        chart and the "weakest axis" logic mean anything. In v4 they were
+        not: throttle came from a Holt residual and the others from an
+        oscillation blend, two different algorithms in different units.
 
-    Also returns avg_axes (avg simultaneous active axes) used by the
-    coordination multiplier.
+        yaw additionally carries the cross-axis coordination penalty (see
+        PSI1_YAW_COORDINATION_WEIGHT), the one fault a per-axis smoothness
+        measure structurally cannot see.
+
+    THE DIAGNOSTICS  (these describe a score, they never produce one)
+    -----------------------------------------------------------------
+    avg_thr_std, extreme_roll_pct, *_jerk, *_recovery_penalty, *_events
+        Carried over from v4 and still accurate descriptions of the stick
+        signal. The feedback text, mistake log and drill recommender quote
+        them to tell a pilot what their stick was actually doing — "your
+        roll reversed direction 4% of the time" is more actionable than a
+        bare roughness figure. They no longer feed the score. Do not
+        reintroduce them into it without reading psi1.py's docstring
+        first: measuring ONE thing well is the entire point of the change.
+
+    Also returns avg_axes (mean simultaneous active axes), descriptive.
     """
     total = max(len(df), 1)
 
@@ -278,191 +317,174 @@ def _compute_penalties(df: pd.DataFrame) -> dict:
     # instead of each penalty silently deciding its own definition of "flying".
     active_mask = (df["throttle"].abs() > FLIGHT_ACTIVE_THROTTLE_THRESHOLD).values
 
-    # ── THROTTLE PENALTY — residual from Holt-smoothed expected throttle ───────
+    # ══════════════════════════════════════════════════════════════════════════
+    #  ψ1 PER-AXIS SMOOTHNESS  —  this, and only this, produces the score
+    # ══════════════════════════════════════════════════════════════════════════
     #
-    # WHAT IS MEASURED
-    # Rather than penalising ALL throttle variation (raw rolling std), we
-    # measure only the UNINTENDED wobble — the deviation from the pilot's
-    # own intended throttle trajectory.
+    # Real timestamps are passed rather than an assumed 60 Hz. The logger sleeps
+    # for whatever remains of each interval, so actual sample spacing drifts
+    # under CPU load; a rate in deflection-per-second has to be divided by the
+    # time that really elapsed, or a stuttering log reads as jerky flying.
     #
-    # A centred moving average cannot distinguish a smooth intentional ramp
-    # from noise, because the ramp residual depends on ramp length vs window.
-    # Holt's double exponential smoothing explicitly models both the current
-    # LEVEL and the current TREND at every sample, adapting in real time.
-    # A smooth linear ramp produces near-zero residual; rapid pumping at the
-    # same average level produces large residual.
-    #
-    # FORMULA
-    #   level[t] = α × thr[t] + (1−α) × (level[t−1] + trend[t−1])
-    #   trend[t] = β × (level[t] − level[t−1]) + (1−β) × trend[t−1]
-    #   smooth[t] = level[t]
-    #   residual[t] = |thr[t] − smooth[t]|
-    #   throttle_instability = mean(residual) during active flight
-    #
-    # CALIBRATION (validated on synthetic pilot data)
-    #   α = 0.15, β = 0.05  — adapts over ~7 / ~20 samples respectively
-    #   residual ≤ 0.003 → penalty 0.0  (expert — smooth ramps, tiny noise)
-    #   residual = 0.041 → penalty 0.5  (moderate pumping)
-    #   residual ≥ 0.080 → penalty 1.0  (constant rapid throttle changes)
-    #
-    # WHY THIS IS MORE ACCURATE THAN ROLLING STD
-    #   Rolling std penalises a pilot who smoothly increases throttle through
-    #   a corner (intentional, correct technique) the same as one who pumps
-    #   throttle randomly (unintentional, incorrect). The residual approach
-    #   correctly gives near-zero penalty to the former and large penalty to
-    #   the latter.
+    # NOTE the mask is passed IN rather than used to slice the frame first.
+    # analyse_axis() differentiates the COMPLETE signal and applies the mask
+    # only when aggregating — see its docstring. Slicing first (what v4 did)
+    # puts samples that are seconds apart next to each other and reads the
+    # join as a violent stick movement.
+    t_seconds  = df["timestamp_ms"].values.astype(float) / 1000.0
+    nominal_dt = 1.0 / float(CONTROLLER_SAMPLE_HZ)
 
-    _THR_ALPHA   = 0.14   # Holt level smoothing factor
-    _THR_BETA    = 0.05   # Holt trend smoothing factor
-    _THR_FLOOR   = 0.002  # residual at or below this → 0.0 penalty
-    _THR_CEILING = 0.03  # residual at or above this → 1.0 penalty (was 0.080;
-                           # tightened because the old ceiling let moderate throttle
-                           # pumping (residual ~0.06) register only a 71% penalty
-                           # when it should be near-maximum; at 0.045 typical
-                           # pumping reaches full penalty accurately)
+    axis_result = {
+        axis: _psi1_axis(
+            df[axis].values,
+            t_seconds,
+            active_mask,
+            reference_roughness = PSI1_REFERENCE_ROUGHNESS[axis],
+            history_window      = PSI1_HISTORY_WINDOW,
+            recency_exponent    = PSI1_RECENCY_EXPONENT,
+            sharpness           = PSI1_SHARPNESS,
+            savgol_window       = PSI1_SAVGOL_WINDOW,
+            savgol_polyorder    = PSI1_SAVGOL_POLYORDER,
+            min_samples         = PSI1_MIN_ACTIVE_SAMPLES,
+            nominal_dt          = nominal_dt,
+            # Throttle is normalised to 0..1 by load_controller_csv(), so it
+            # is one-sided by construction and must skip the one-sided fault
+            # test — otherwise every log ever recorded would be flagged.
+            bipolar              = (axis != "throttle"),
+            quality_dead_std     = PSI1_QUALITY_DEAD_STD,
+            quality_deadband     = PSI1_QUALITY_DEADBAND,
+            quality_min_used     = PSI1_QUALITY_MIN_USED,
+            quality_min_minority = PSI1_QUALITY_MIN_MINORITY,
+        )
+        for axis in ("throttle", "roll", "pitch", "yaw")
+    }
 
-    thr_vals = df["throttle"].values.astype(float)
-    active   = active_mask
+    # ── YAW COORDINATION — the one cross-axis fault ψ1 cannot see ─────────────
+    # ψ1 scores each signal in isolation, so a pilot who steers with yaw
+    # instead of roll can produce a perfectly smooth yaw trace and score well
+    # on it. The input is smooth; it is also the wrong input. Folded into the
+    # yaw axis score as a multiplier, so it lands on the axis it describes,
+    # and weighted so it modulates that axis rather than dominating it. Set
+    # PSI1_YAW_COORDINATION_WEIGHT to 0.0 for a strictly paper-faithful score.
+    yaw_coordination_penalty = _yaw_coordination_penalty(
+        df, YAW_COORDINATION_ROLL_ACTIVE_THRESHOLD,
+        YAW_COORDINATION_YAW_ACTIVE_THRESHOLD, YAW_COORDINATION_CEILING,
+        active_mask)
+    if axis_result["yaw"]["reliable"]:
+        axis_result["yaw"]["smoothness"] *= (
+            1.0 - PSI1_YAW_COORDINATION_WEIGHT * yaw_coordination_penalty)
+        axis_result["yaw"]["penalty"] = 1.0 - axis_result["yaw"]["smoothness"]
 
-    if active.sum() > 30 and len(thr_vals) >= 2:
-        # Holt double exponential smoothing
-        _lv = np.zeros(len(thr_vals))   # level
-        _tr = np.zeros(len(thr_vals))   # trend
+    # ── Per-axis leniency factors ─────────────────────────────────────────────
+    # Internal tuning knobs, never surfaced in the dashboard — see
+    # THROTTLE_LENIENCY_FACTOR and friends in config/settings.py. 1.0 = no
+    # change; <1.0 reduces that axis's penalty (more forgiving). Clamped back
+    # into [0,1], since a factor could otherwise push a penalty out of range.
+    # Skipped for an unreliable axis, which has no penalty to soften.
+    _leniency = {
+        "throttle": THROTTLE_LENIENCY_FACTOR,
+        "roll":     ROLL_LENIENCY_FACTOR,
+        "pitch":    PITCH_LENIENCY_FACTOR,
+        "yaw":      YAW_LENIENCY_FACTOR,
+    }
+    for axis, res in axis_result.items():
+        if res["reliable"]:
+            res["penalty"]    = float(min(1.0, max(0.0,
+                                    res["penalty"] * _leniency[axis])))
+            res["smoothness"] = 1.0 - res["penalty"]
+
+    throttle_penalty = axis_result["throttle"]["penalty"]
+    roll_penalty     = axis_result["roll"]["penalty"]
+    pitch_penalty    = axis_result["pitch"]["penalty"]
+    yaw_penalty      = axis_result["yaw"]["penalty"]
+
+    # ══════════════════════════════════════════════════════════════════════════
+    #  DESCRIPTIVE DIAGNOSTICS  —  reported, never scored
+    # ══════════════════════════════════════════════════════════════════════════
+    # Nothing below this line influences the control score. It exists so the
+    # feedback text can say what the stick was doing, not just how rough it was.
+
+    # Throttle steadiness — residual from a Holt double-exponentially smoothed
+    # expected throttle. Holt models both LEVEL and TREND at every sample, so a
+    # smooth intentional ramp leaves a near-zero residual while pumping at the
+    # same average level leaves a large one. That property is why it survives
+    # as a diagnostic: it separates deliberate throttle changes from unintended
+    # ones, which is exactly the distinction a pilot needs described to them.
+    #   level[t] = α·thr[t] + (1−α)·(level[t−1] + trend[t−1])
+    #   trend[t] = β·(level[t] − level[t−1]) + (1−β)·trend[t−1]
+    #   residual = |thr[t] − level[t]|
+    _THR_ALPHA = 0.14
+    _THR_BETA  = 0.05
+    thr_vals   = df["throttle"].values.astype(float)
+    if active_mask.sum() > 30 and len(thr_vals) >= 2:
+        _lv    = np.zeros(len(thr_vals))
+        _tr    = np.zeros(len(thr_vals))
         _lv[0] = thr_vals[0]
         _tr[0] = thr_vals[1] - thr_vals[0]
         for _t in range(1, len(thr_vals)):
             _lv[_t] = (_THR_ALPHA * thr_vals[_t]
                        + (1 - _THR_ALPHA) * (_lv[_t-1] + _tr[_t-1]))
-            _tr[_t] = (_THR_BETA  * (_lv[_t] - _lv[_t-1])
-                       + (1 - _THR_BETA)  * _tr[_t-1])
-        _residuals    = np.abs(thr_vals - _lv)
-        avg_thr_std   = float(_residuals[active].mean())   # kept for display/compat
+            _tr[_t] = (_THR_BETA * (_lv[_t] - _lv[_t-1])
+                       + (1 - _THR_BETA) * _tr[_t-1])
+        avg_thr_std = float(np.abs(thr_vals - _lv)[active_mask].mean())
     else:
-        avg_thr_std = _THR_CEILING   # penalise fully if no active flight
+        avg_thr_std = 0.0
 
-    throttle_penalty = float(min(1.0, max(0.0,
-        (avg_thr_std - _THR_FLOOR) / (_THR_CEILING - _THR_FLOOR))))
-    # Internal tuning knob, not surfaced anywhere in the dashboard — see
-    # THROTTLE_LENIENCY_FACTOR in config/settings.py. 1.0 = no change;
-    # <1.0 reduces the penalty (more forgiving); clamped back to [0,1]
-    # since a factor could otherwise push it outside the valid range.
-    throttle_penalty = float(min(1.0, max(0.0, throttle_penalty * THROTTLE_LENIENCY_FACTOR)))
+    # Oscillation / jerk / recovery per axis, through the shared helpers in
+    # signal_utils.py — the same implementation Training Mode's live drill
+    # scoring uses, so the offline and live views can never drift apart.
+    diag: Dict[str, dict] = {}
+    for axis, noise_floor, spike_thr, stable_thr, window in (
+        ("roll",  ROLL_REVERSAL_NOISE_FLOOR,  ROLL_SPIKE_RATE_THRESHOLD,
+         ROLL_STABLE_RATE_THRESHOLD,  ROLL_RECOVERY_WINDOW_FRAMES),
+        ("pitch", PITCH_REVERSAL_NOISE_FLOOR, PITCH_SPIKE_RATE_THRESHOLD,
+         PITCH_STABLE_RATE_THRESHOLD, PITCH_RECOVERY_WINDOW_FRAMES),
+        ("yaw",   YAW_REVERSAL_NOISE_FLOOR,   YAW_SPIKE_RATE_THRESHOLD,
+         YAW_STABLE_RATE_THRESHOLD,   YAW_RECOVERY_WINDOW_FRAMES),
+    ):
+        vals = df.loc[active_mask, axis].values.astype(float)
+        osc_rate, _, avg_jerk, signed_rate = _axis_reversal_and_jerk(
+            vals, noise_floor)
+        rec_penalty, events = _axis_recovery_penalty(
+            signed_rate, spike_thr, stable_thr, window)
+        diag[axis] = {"osc": osc_rate, "jerk": avg_jerk,
+                      "recovery": rec_penalty, "events": events}
 
-    # ── ROLL PENALTY (v4 — oscillation + jerk + recovery) ──────────────────────
-    # Replaces the old "% of frames with |roll| > 0.66" exceedance rate, which
-    # let a pilot fly badly in short bursts and still score well as long as
-    # most frames stayed under the line. Now measures HOW the stick moves,
-    # not just whether it crossed a limit. Restricted to active_mask (see
-    # above) so idle/pre-arm time cannot contaminate the reading.
-    roll_vals = df.loc[active_mask, "roll"].values.astype(float)
-    (roll_osc_rate, roll_avg_reversal_mag,
-     roll_avg_jerk, roll_signed_rate) = _axis_reversal_and_jerk(
-        roll_vals, ROLL_REVERSAL_NOISE_FLOOR)
-
-    roll_osc_penalty = float(min(1.0, max(0.0,
-        (roll_osc_rate - ROLL_OSCILLATION_FLOOR) /
-        (ROLL_OSCILLATION_CEILING - ROLL_OSCILLATION_FLOOR))))
-    roll_jerk_penalty = float(min(1.0, max(0.0,
-        (roll_avg_jerk - ROLL_JERK_FLOOR) /
-        (ROLL_JERK_CEILING - ROLL_JERK_FLOOR))))
-    roll_recovery_penalty, roll_events = _axis_recovery_penalty(
-        roll_signed_rate, ROLL_SPIKE_RATE_THRESHOLD,
-        ROLL_STABLE_RATE_THRESHOLD, ROLL_RECOVERY_WINDOW_FRAMES)
-
-    _r_w_osc, _r_w_jerk, _r_w_rec = ROLL_PENALTY_WEIGHTS
-    roll_penalty = float(min(1.0,
-        _r_w_osc  * roll_osc_penalty +
-        _r_w_jerk * roll_jerk_penalty +
-        _r_w_rec  * roll_recovery_penalty))
-    # Internal tuning knob, not surfaced anywhere in the dashboard — see
-    # ROLL_LENIENCY_FACTOR in config/settings.py.
-    roll_penalty = float(min(1.0, max(0.0, roll_penalty * ROLL_LENIENCY_FACTOR)))
-
-    # ── PITCH PENALTY (v4 — oscillation + jerk + recovery) ─────────────────────
-    # Replaces the old "% of frames with pitch_rate > 0.10" exceedance rate.
-    # Restricted to active_mask, same reasoning as roll above.
-    pitch_vals = df.loc[active_mask, "pitch"].values.astype(float)
-    (pitch_osc_rate, pitch_avg_reversal_mag,
-     pitch_avg_jerk, pitch_signed_rate) = _axis_reversal_and_jerk(
-        pitch_vals, PITCH_REVERSAL_NOISE_FLOOR)
-
-    pitch_osc_penalty = float(min(1.0, max(0.0,
-        (pitch_osc_rate - PITCH_OSCILLATION_FLOOR) /
-        (PITCH_OSCILLATION_CEILING - PITCH_OSCILLATION_FLOOR))))
-    pitch_jerk_penalty = float(min(1.0, max(0.0,
-        (pitch_avg_jerk - PITCH_JERK_FLOOR) /
-        (PITCH_JERK_CEILING - PITCH_JERK_FLOOR))))
-    pitch_recovery_penalty, pitch_events = _axis_recovery_penalty(
-        pitch_signed_rate, PITCH_SPIKE_RATE_THRESHOLD,
-        PITCH_STABLE_RATE_THRESHOLD, PITCH_RECOVERY_WINDOW_FRAMES)
-
-    _p_w_osc, _p_w_jerk, _p_w_rec = PITCH_PENALTY_WEIGHTS
-    pitch_penalty = float(min(1.0,
-        _p_w_osc  * pitch_osc_penalty +
-        _p_w_jerk * pitch_jerk_penalty +
-        _p_w_rec  * pitch_recovery_penalty))
-    # Internal tuning knob, not surfaced anywhere in the dashboard — see
-    # PITCH_LENIENCY_FACTOR in config/settings.py.
-    pitch_penalty = float(min(1.0, max(0.0, pitch_penalty * PITCH_LENIENCY_FACTOR)))
-
-    # ── YAW PENALTY (v4 — oscillation + jerk + coordination + recovery) ────────
-    # Replaces the old "% of frames with |yaw| > 0.77" exceedance rate. Also
-    # folds in the yaw-steering-instead-of-roll-steering signature, which a
-    # per-axis-only penalty structurally cannot see. Restricted to
-    # active_mask — this is the fix for the idle-frame yaw-coordination bug.
-    yaw_vals = df.loc[active_mask, "yaw"].values.astype(float)
-    (yaw_osc_rate, yaw_avg_reversal_mag,
-     yaw_avg_jerk, yaw_signed_rate) = _axis_reversal_and_jerk(
-        yaw_vals, YAW_REVERSAL_NOISE_FLOOR)
-
-    yaw_osc_penalty = float(min(1.0, max(0.0,
-        (yaw_osc_rate - YAW_OSCILLATION_FLOOR) /
-        (YAW_OSCILLATION_CEILING - YAW_OSCILLATION_FLOOR))))
-    yaw_jerk_penalty = float(min(1.0, max(0.0,
-        (yaw_avg_jerk - YAW_JERK_FLOOR) /
-        (YAW_JERK_CEILING - YAW_JERK_FLOOR))))
-    yaw_recovery_penalty, yaw_events = _axis_recovery_penalty(
-        yaw_signed_rate, YAW_SPIKE_RATE_THRESHOLD,
-        YAW_STABLE_RATE_THRESHOLD, YAW_RECOVERY_WINDOW_FRAMES)
-    yaw_coordination_penalty = _yaw_coordination_penalty(
-        df, YAW_COORDINATION_ROLL_ACTIVE_THRESHOLD,
-        YAW_COORDINATION_YAW_ACTIVE_THRESHOLD, YAW_COORDINATION_CEILING,
-        active_mask)
-
-    _y_w_osc, _y_w_jerk, _y_w_coord, _y_w_rec = YAW_PENALTY_WEIGHTS
-    yaw_penalty = float(min(1.0,
-        _y_w_osc   * yaw_osc_penalty +
-        _y_w_jerk  * yaw_jerk_penalty +
-        _y_w_coord * yaw_coordination_penalty +
-        _y_w_rec   * yaw_recovery_penalty))
-    # Internal tuning knob, not surfaced anywhere in the dashboard — see
-    # YAW_LENIENCY_FACTOR in config/settings.py.
-    yaw_penalty = float(min(1.0, max(0.0, yaw_penalty * YAW_LENIENCY_FACTOR)))
-
-    # ── COORDINATION (overall, unrelated to yaw-specific penalty above) ────────
     avg_axes = float(df["multi_axis_count"].mean())
 
     return {
+        # ── Penalties — these produce the control score ────────────────────
         "throttle_penalty":  throttle_penalty,
         "roll_penalty":      roll_penalty,
         "pitch_penalty":     pitch_penalty,
         "yaw_penalty":       yaw_penalty,
+
+        # ── ψ1 internals — the numbers those penalties are made of ─────────
+        # axis_result carries the full per-axis dict (roughness, smoothness,
+        # rate_rms, worst_index, samples_used, reliable) so the explainers in
+        # core/scoring.py can describe a score using the exact values that
+        # produced it rather than recomputing an approximation.
+        "axis_result":        axis_result,
+        "throttle_roughness": axis_result["throttle"]["roughness"],
+        "roll_roughness":     axis_result["roll"]["roughness"],
+        "pitch_roughness":    axis_result["pitch"]["roughness"],
+        "yaw_roughness":      axis_result["yaw"]["roughness"],
+
+        # ── Descriptive diagnostics — reported, never scored ───────────────
         "avg_axes":          avg_axes,
-        # raw values for display / backward-compat field names
         "avg_thr_std":       avg_thr_std,
-        "extreme_roll_pct":  roll_osc_rate  * 100,   # now: oscillation rate
-        "pitch_spike_pct":   pitch_osc_rate * 100,   # now: oscillation rate
-        "large_yaw_pct":     yaw_osc_rate   * 100,   # now: oscillation rate
-        # new v4 diagnostics
-        "roll_jerk":               roll_avg_jerk,
-        "roll_recovery_penalty":   roll_recovery_penalty,
-        "roll_events":             roll_events,
-        "pitch_jerk":              pitch_avg_jerk,
-        "pitch_recovery_penalty":  pitch_recovery_penalty,
-        "pitch_events":            pitch_events,
-        "yaw_jerk":                yaw_avg_jerk,
-        "yaw_recovery_penalty":    yaw_recovery_penalty,
-        "yaw_events":              yaw_events,
+        "extreme_roll_pct":  diag["roll"]["osc"]  * 100,   # direction-reversal rate
+        "pitch_spike_pct":   diag["pitch"]["osc"] * 100,
+        "large_yaw_pct":     diag["yaw"]["osc"]   * 100,
+        "roll_jerk":                diag["roll"]["jerk"],
+        "roll_recovery_penalty":    diag["roll"]["recovery"],
+        "roll_events":              diag["roll"]["events"],
+        "pitch_jerk":               diag["pitch"]["jerk"],
+        "pitch_recovery_penalty":   diag["pitch"]["recovery"],
+        "pitch_events":             diag["pitch"]["events"],
+        "yaw_jerk":                 diag["yaw"]["jerk"],
+        "yaw_recovery_penalty":     diag["yaw"]["recovery"],
+        "yaw_events":               diag["yaw"]["events"],
         "yaw_coordination_penalty": yaw_coordination_penalty,
     }
 
@@ -470,100 +492,145 @@ def _compute_penalties(df: pd.DataFrame) -> dict:
 def compute_controller_control_score(df: pd.DataFrame,
                                       crash_count: int = 0) -> dict:
     """
-    Compute a 0-50 control score purely from controller stick data.
-    No video quality factor is applied — score is 100% stick-based.
+    Compute the 0–50 control score from controller stick data, following the
+    ψ1 methodology of Doroftei et al. (drone_performance.pdf, eq. 6). No
+    video quality factor is applied — the score is 100% stick-based.
 
-    Formula
+    FORMULA
     -------
-        BASE  = 1 − (0.45 × Throttle²)
-                  − (0.30 × Roll²)
-                  − (0.15 × Pitch²)
-                  − (0.10 × Yaw²)
+        S_a  = 1 / (1 + (D_a / D_ref_a)^p)      per axis, from _compute_penalties()
+        S    = Π_a S_a^{w_a}                    weighted geometric mean, Σw = 1
+        CONTROL = SCORE_CONTROL_MAX × S
 
-        CONTROL = min(50, 50 × BASE) − CRASH_DEDUCTION
+    where D_a is the axis's ψ1 roughness — the recency-weighted deviation of
+    the stick's rate of change from its own recent history (eq. 3). See
+    psi1.py for the derivation of every step.
 
-        Note: coordination multiplier removed — it inflated scores by up to
-        ×1.15 and masked real axis penalties in the BASE calculation.
+    WHY THE COMBINATION IS MULTIPLICATIVE
+    --------------------------------------
+    Because eq. (6) is: ψ1 divides by a PRODUCT of the per-signal gradients,
+    not a sum. That is not incidental. Under a weighted sum, a pilot who
+    cannot hold throttle at all (S = 0.05) but is fine on the other three
+    still collects ~60% of the points — three good axes dilute one
+    catastrophic one into a mild deduction. Under a product they do not:
+    as any S_a → 0, the total → 0. A pilot who cannot hold throttle is not
+    a good pilot with one weak axis.
 
-    Penalty thresholds (tightened for higher sensitivity)
-    ------------------------------------------------------
-    Throttle : Holt residual 0.003–0.080.  Expert < 0.003; severe pumping > 0.080.
-               A real throttle oscillation (std ≈ 0.10) now gives 58% penalty
-               instead of the old 20%.
-    Roll / Pitch / Yaw (v4): no longer a simple exceedance rate. Each is a
-               weighted blend of oscillation-intensity (direction reversals),
-               jerk (smoothness), recovery-behaviour after stick-rate spikes,
-               and — for yaw only — a stick-coordination penalty for
-               yaw-steering instead of roll-steering. See _compute_penalties()
-               and the module "New in v4" docstring for the full formula.
+    The weighted geometric mean is that product, with the exponents
+    normalised to sum to 1 so four respectable axes do not collapse (a raw
+    Π of four 0.8s is 0.41). It is computed in log space, so it stays
+    stable however small an individual axis score gets.
 
-    Differentiated weights
-    ----------------------
-    Throttle 0.45 — highest.  Throttle consistency is the dominant factor.
-    Roll     0.30 — gate accuracy and cornering speed.
-    Pitch    0.15 — porpoising penalised less than roll.
-    Yaw      0.10 — minor corrective input; expert pilots use very little.
+    AXIS EXPONENTS  (PSI1_AXIS_WEIGHTS in config/settings.py)
+    ----------------------------------------------------------
+    Throttle 0.40 — dominant consistency signal
+    Roll     0.30 — gate accuracy and cornering; most impactful on lap time
+    Pitch    0.20 — porpoising
+    Yaw      0.10 — minor corrective input; experts use very little
 
-    Quadratic penalties — small mistakes cost almost nothing, large ones
-    cost heavily.  Consistent moderate errors score appropriately (~30/50)
-    rather than being clamped to zero.
+    Carried over unchanged from the previous implementation, which had
+    validated the relative importance of the four axes against real pilots.
+    The combination rule changed; which axes matter most did not. Note that
+    a small exponent does not make an axis ignorable — because the
+    combination is multiplicative, a yaw score near zero still pulls the
+    total down hard at w = 0.10.
 
-    Crash deduction — −5 pts per crash, maximum −25 pts.
+    UNRELIABLE AXES
+    ---------------
+    An axis with too little observed active flight (PSI1_MIN_ACTIVE_SAMPLES)
+    is DROPPED from the product and its exponent redistributed across the
+    rest, rather than being scored. Scoring an unobserved axis as 0 would
+    invent a fault; scoring it as 1 would invent competence. If no axis at
+    all is reliable the session cannot be scored and this returns 0 with
+    reliable=False, for the caller to handle.
+
+    CRASHES
+    -------
+    Not deducted here. compute_scores() applies the crash penalty once, to
+    the final total; deducting here as well would double-count it. The
+    parameter is accepted and echoed into `detail` for diagnostics only.
     """
-    p = _compute_penalties(df)
+    p           = _compute_penalties(df)
+    axis_result = p["axis_result"]
 
-    # Penalty exponent 1.3 — intermediate between linear (1.0) and quadratic (2.0).
-    # Exponent 2 was too forgiving: a 0.5 penalty cost only 0.5²=0.25 × weight,
-    # meaning moderate-bad flying was compressed toward the top of the scale.
-    # Exponent 1.3 gives moderate penalties roughly 40% more impact than quadratic
-    # while still rewarding very good pilots slightly over a pure linear formula,
-    # producing realistic separation across skill levels:
-    #   Expert (all penalties near 0)  → ~48/50
-    #   Competent (moderate penalties) → ~34-40/50
-    #   Poor (high penalties)          → ~14-22/50
-    #   Very bad (max penalties)       → ~8-14/50
-    #
-    # Axis weights (must sum to 1.0):
-    #   Throttle 0.40 — primary consistency signal; Holt residual is the most
-    #                    reliable per-axis metric from the validated calibration
-    #   Roll     0.30 — gate accuracy and cornering; most impactful on lap time
-    #   Pitch    0.20 — porpoising now weighted higher (was 0.15) because
-    #                    pitch spike rate is a reliable bad-pilot indicator
-    #   Yaw      0.10 — minor corrective input; expert pilots rarely exceed threshold
-    _EXP = 1.1
-    base = (
-        1.0
-        - 0.40 * p["throttle_penalty"] ** _EXP
-        - 0.30 * p["roll_penalty"]     ** _EXP
-        - 0.20 * p["pitch_penalty"]    ** _EXP
-        - 0.10 * p["yaw_penalty"]      ** _EXP
-    )
-    base = float(max(0.0, base))
+    smoothness = {axis: res["smoothness"]
+                  for axis, res in axis_result.items() if res["reliable"]}
 
-    raw_score   = 50.0 * base
-    total_score = float(max(0.0, min(50.0, raw_score)))
-    # Crash penalty NOT deducted here — applied once in compute_scores()
-    # final = control + gate − crash_penalty. Deducting here too would
-    # subtract crash penalty twice, halving the score unfairly.
-    crash_ded   = 0.0
+    if smoothness:
+        # combine_axes() renormalises the exponents over whatever axes it is
+        # given, so dropping an unreliable axis redistributes its weight
+        # across the survivors automatically.
+        base = _psi1_combine(smoothness, PSI1_AXIS_WEIGHTS)
+    else:
+        base = 0.0
+
+    total_score = float(max(0.0, min(SCORE_CONTROL_MAX,
+                                     SCORE_CONTROL_MAX * base)))
 
     return {
         "total":            round(total_score,           1),
-        "tilt_penalty":     round(p["roll_penalty"],     3),   # kept for compat
+        "tilt_penalty":     round(p["roll_penalty"],     3),   # legacy field name
         "pitch_penalty":    round(p["pitch_penalty"],    3),
         "yaw_penalty":      round(p["yaw_penalty"],      3),
         "throttle_penalty": round(p["throttle_penalty"], 3),
         "base_score":       round(base,                  3),
-        "coord_multiplier": 1.0,                               # removed
-        "crash_deduction":  round(crash_ded,             1),
+        "coord_multiplier": 1.0,                               # removed in v4
+        "crash_deduction":  0.0,                               # applied in compute_scores()
+        "axes_scored":      sorted(smoothness),
+        "reliable":         bool(smoothness),
         "detail": {
-            "extreme_roll_pct": round(p["extreme_roll_pct"], 1),   # oscillation rate %
-            "pitch_spike_pct":  round(p["pitch_spike_pct"],  1),   # oscillation rate %
-            "large_yaw_pct":    round(p["large_yaw_pct"],    1),   # oscillation rate %
+            # ── ψ1 — the numbers that produced this score ──────────────────
+            # Each axis's roughness alongside the reference it was judged
+            # against, so a reader can see not just "roll was rough" but how
+            # rough relative to what. The explainers in core/scoring.py read
+            # exactly these, never a recomputed approximation.
+            "psi1_base":        round(base, 4),
+            "throttle_roughness": round(p["throttle_roughness"], 4),
+            "roll_roughness":     round(p["roll_roughness"],     4),
+            "pitch_roughness":    round(p["pitch_roughness"],    4),
+            "yaw_roughness":      round(p["yaw_roughness"],      4),
+            "roughness_ref":      dict(PSI1_REFERENCE_ROUGHNESS),
+            "axis_smoothness":  {a: round(s, 3) for a, s in smoothness.items()},
+            # Savitzky-Golay deriv=1/2/3 off the same polynomial fit. Only
+            # the velocity feeds the score (eq. 3 is defined on rates);
+            # accel and jerk are consistent descriptions of the same fitted
+            # signal rather than separately-filtered second opinions.
+            "axis_rate_rms":    {a: round(r["rate_rms"], 4)
+                                 for a, r in axis_result.items()},
+            "axis_accel_rms":   {a: round(r["accel_rms"], 3)
+                                 for a, r in axis_result.items()},
+            "axis_jerk_rms":    {a: round(r["jerk_rms"], 2)
+                                 for a, r in axis_result.items()},
+            # False if the log's sample spacing varies enough to perturb a
+            # fixed-sample-count polynomial window — dropped samples, a
+            # paused log, a clock reset.
+            "axis_spacing_uniform": {a: r["spacing_uniform"]
+                                     for a, r in axis_result.items()},
+            # Why any axis was dropped from the score. An empty string means
+            # the axis was scored normally. A dead or one-sided channel
+            # reads as PERFECTLY SMOOTH to psi1, so it is excluded rather
+            # than scored — see axis_quality() in psi1.py.
+            "axis_unreliable_reason": {a: r["unreliable_reason"]
+                                       for a, r in axis_result.items()
+                                       if r["unreliable_reason"]},
+            "axis_longest_frozen":  {a: r["quality"]["longest_frozen"]
+                                     for a, r in axis_result.items()},
+            "axis_minority_share":  {a: (None
+                                         if r["quality"]["minority_share"] != r["quality"]["minority_share"]
+                                         else round(r["quality"]["minority_share"], 4))
+                                     for a, r in axis_result.items()},
+            "axis_samples":     {a: r["samples_used"]
+                                 for a, r in axis_result.items()},
+            "axis_worst_index": {a: r["worst_index"]
+                                 for a, r in axis_result.items()},
+
+            # ── Descriptive diagnostics — reported, never scored ───────────
+            "extreme_roll_pct": round(p["extreme_roll_pct"], 1),   # direction-reversal rate
+            "pitch_spike_pct":  round(p["pitch_spike_pct"],  1),
+            "large_yaw_pct":    round(p["large_yaw_pct"],    1),
             "avg_thr_std":      round(p["avg_thr_std"],      4),
             "avg_axes":         round(p["avg_axes"],         2),
             "crash_count":      crash_count,
-            # v4 diagnostics — useful for debugging anomalous scores
             "roll_jerk":                round(p["roll_jerk"],                4),
             "roll_recovery_penalty":    round(p["roll_recovery_penalty"],    3),
             "roll_events":              p["roll_events"],
@@ -587,12 +654,15 @@ def score_throttle_management(df: pd.DataFrame) -> dict:
     Throttle technique tile score.
 
     Calls _compute_penalties() — the same shared helper used by
-    compute_controller_control_score() — so tile and control score
-    are guaranteed to use identical raw numbers.
+    compute_controller_control_score() — so tile and control score are
+    guaranteed to use identical raw numbers.
 
-    Tile score = 1 − throttle_penalty
-    (penalty is quadratic in the control formula, but the tile shows
-    the linear penalty inverted so 0% penalty = 100% tile score)
+    Tile score = 1 − throttle_penalty = the ψ1 throttle smoothness S_a
+    directly, so 100% means "throttle rate never deviated from its own
+    recent trend" and the tile is on the same scale as the other three.
+
+    avg_thr_std (Holt residual) is returned for the feedback text only —
+    it describes throttle steadiness but no longer scores it.
     """
     p = _compute_penalties(df)
     composite = float(max(0.0, 1.0 - p["throttle_penalty"]))
@@ -609,9 +679,11 @@ def analyse_roll_technique(df: pd.DataFrame) -> dict:
 
     Calls _compute_penalties() — shared with compute_controller_control_score().
 
-    Tile score = 1 − roll_penalty, where roll_penalty (v4) is a blend of
-    oscillation-intensity, jerk, and recovery-behaviour — see the "New in
-    v4" module docstring.
+    Tile score = 1 − roll_penalty = the ψ1 roll smoothness S_a.
+
+    extreme_roll_pct / roll_jerk / recovery_penalty / events are
+    DESCRIPTIVE only — they explain what the roll stick was doing but no
+    longer contribute to the score. See the "New in v5" module docstring.
     """
     p = _compute_penalties(df)
     composite = float(max(0.0, 1.0 - p["roll_penalty"]))
@@ -630,12 +702,16 @@ def score_yaw_discipline(df: pd.DataFrame) -> dict:
     Yaw discipline tile score.
 
     Calls _compute_penalties() — shared with compute_controller_control_score().
-    Score = 1 − yaw_penalty, where yaw_penalty (v4) blends oscillation-
-    intensity, jerk, recovery-behaviour, and the yaw-steering-instead-of-
-    roll-steering coordination penalty — see the "New in v4" module docstring.
 
-    yaw_active_pct and compensatory_pct shown for display only (raw
-    descriptive stats, independent of the penalty weighting above).
+    Score = 1 − yaw_penalty = the ψ1 yaw smoothness, after the cross-axis
+    coordination penalty has been folded in (PSI1_YAW_COORDINATION_WEIGHT).
+    Yaw is the one axis whose score is not purely ψ1, because steering with
+    yaw instead of roll produces a perfectly smooth yaw trace that a
+    per-axis smoothness measure cannot fault — see the "New in v5" module
+    docstring.
+
+    yaw_active_pct, compensatory_pct, large_yaw_pct, yaw_jerk and
+    recovery_penalty are DESCRIPTIVE only.
     """
     p     = _compute_penalties(df)
     yaw   = df["yaw"].abs()
@@ -664,9 +740,10 @@ def score_pitch_control(df: pd.DataFrame) -> dict:
 
     Calls _compute_penalties() — shared with compute_controller_control_score().
 
-    Tile score = 1 − pitch_penalty, where pitch_penalty (v4) is a blend of
-    oscillation-intensity, jerk, and recovery-behaviour — see the "New in
-    v4" module docstring.
+    Tile score = 1 − pitch_penalty = the ψ1 pitch smoothness S_a.
+
+    pitch_spike_pct / pitch_jerk / recovery_penalty / events are
+    DESCRIPTIVE only — see the "New in v5" module docstring.
     """
     p = _compute_penalties(df)
     composite = float(max(0.0, 1.0 - p["pitch_penalty"]))
@@ -994,10 +1071,14 @@ def generate_precise_feedback(controller_df: pd.DataFrame,
     # Throttle management composite
     tm = score_throttle_management(df)
     if tm["composite"] < 0.5:
+        # avg_thr_std is the Holt residual — the deviation of throttle from
+        # its own smoothed level-and-trend. Descriptive only; the score above
+        # comes from ψ1 roughness. Labelled accurately here: it was previously
+        # called a "rolling std", which it has not been for some time.
         feedback.append(
             f"<b>THROTTLE TECHNIQUE:</b> Management score {tm['composite']:.0%}. "
-            f"Rolling std = {tm['avg_thr_std']:.3f} "
-            f"(expert target: &lt;0.03 — hold a steady cruise throttle)."
+            f"Throttle wobble (deviation from your own intended throttle "
+            f"trend) = {tm['avg_thr_std']:.3f} — hold a steady cruise throttle."
         )
 
     # ── Roll ──────────────────────────────────────────────────────────────────

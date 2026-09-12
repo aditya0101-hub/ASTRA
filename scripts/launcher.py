@@ -200,71 +200,23 @@ def obs_stop_recording(client) -> None:
 #  CONTROLLER LOGGER
 # ══════════════════════════════════════════════════════════════════════════════
 
-class ControllerLogger:
-    def __init__(self, output_path: str,
-                 sample_hz: int = CONTROLLER_SAMPLE_HZ,
-                 axis_map: dict = None):
-        self.output_path = output_path
-        self.sample_hz   = sample_hz
-        self.axis_map    = axis_map or CONTROLLER_AXIS_MAP
-        self._rows       = []
-        self._stop       = threading.Event()
-        self._thread     = None
-        self._epoch      = 0.0
-        self.error       = ""
-
-    def start(self, shared_epoch: float) -> None:
-        self._epoch  = shared_epoch
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop.set()
-        if self._thread:
-            self._thread.join(timeout=5)
-        self._save()
-
-    def _run(self) -> None:
-        try:
-            import pygame
-        except ImportError:
-            self.error = "pygame not installed — run: pip install pygame"
-            return
-        pygame.init()
-        pygame.joystick.init()
-        if pygame.joystick.get_count() == 0:
-            self.error = "Controller disconnected during recording"
-            pygame.quit()
-            return
-        joy      = pygame.joystick.Joystick(0)
-        joy.init()
-        interval = 1.0 / self.sample_hz
-        while not self._stop.is_set():
-            t0 = time.time()
-            pygame.event.pump()
-            ts_ms = round((time.time() - self._epoch) * 1000)
-            try:
-                t = joy.get_axis(self.axis_map["throttle"])
-                r = joy.get_axis(self.axis_map["roll"])
-                p = joy.get_axis(self.axis_map["pitch"])
-                y = joy.get_axis(self.axis_map["yaw"])
-                self._rows.append([ts_ms,
-                                   round(t,4), round(r,4),
-                                   round(p,4), round(y,4)])
-            except Exception:
-                pass
-            time.sleep(max(0.0, interval - (time.time() - t0)))
-        pygame.quit()
-
-    def _save(self) -> None:
-        Path(self.output_path).parent.mkdir(parents=True, exist_ok=True)
-        with open(self.output_path, "w", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(["timestamp_ms","throttle","roll","pitch","yaw"])
-            w.writerows(self._rows)
-        dur = self._rows[-1][0] / 1000 if self._rows else 0
-        print(f"{G}  ✓ Controller: {len(self._rows):,} rows "
-              f"({dur:.1f}s) → {self.output_path}{NC}")
+# The duplicate ControllerLogger that used to live here has been removed.
+# It was a second, divergent copy of the recording loop, and every defect
+# diagnosed in the old controller/logger.py was present in it as well —
+# plus `except Exception: pass`, which swallowed axis-read errors entirely.
+# Since START_RECORDING.bat drives THIS file, that copy is what actually
+# produced the sessions in data/training_sessions; fixing only the module
+# would have changed nothing about what gets recorded.
+#
+# controller.logger.ControllerRecorder is now the single implementation.
+# It exposes the same start(epoch) / stop() / .error surface this launcher
+# already used, and additionally records every axis, button and hat, writes
+# a sidecar .meta.json with device provenance, samples on an absolute
+# deadline schedule, and health-checks the result before it is trusted.
+#
+# Imported from the submodule rather than the package so that recording
+# never depends on OpenCV (see controller/__init__.py).
+from controller.logger import ControllerRecorder, print_health
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -321,24 +273,33 @@ def run_launcher(session_name=None, obs_only=False, ctrl_only=False):
 
     # ── Pre-flight: controller ─────────────────────────────────────────────
     if not obs_only:
+        # Pre-flight through the SAME helpers the recorder uses, so the
+        # launcher cannot disagree with it about which device is opened or
+        # whether the axis map fits that device.
+        #
+        # Validating the map HERE, before the countdown, is the point: the
+        # recorder rejects a bad map too, but by then the pilot has already
+        # flown and the CSV is empty. A map that points at axes the
+        # transmitter does not have must cost a message, not a session.
         try:
-            import pygame
-            pygame.init()
-            pygame.joystick.init()
-            if pygame.joystick.get_count() == 0:
-                print(f"{R}  ERROR: No controller detected.{NC}")
-                print("  Connect your transmitter and try again.")
-                if obs_client:
-                    try: obs_client.disconnect()
-                    except Exception: pass
-                sys.exit(1)
-            joy = pygame.joystick.Joystick(0)
-            joy.init()
-            print(f"{G}  ✓ Controller: {joy.get_name()}{NC}")
-            pygame.quit()
+            from controller.logger import open_controller, validate_axis_map
         except ImportError:
             print(f"{R}  ERROR: pygame not installed.{NC}")
             print("  Run: pip install pygame")
+            sys.exit(1)
+        try:
+            _joy, _info = open_controller(0)
+            validate_axis_map(CONTROLLER_AXIS_MAP, _info["num_axes"])
+            print(f"{G}  ✓ Controller: {_info['name']}  "
+                  f"({_info['num_axes']} axes, {_info['num_buttons']} buttons){NC}")
+            print(f"{G}    Axis map: " +
+                  ", ".join(f"{a}=A{CONTROLLER_AXIS_MAP[a]}"
+                            for a in ("throttle", "roll", "pitch", "yaw")) + NC)
+        except (RuntimeError, ValueError) as exc:
+            print(f"{R}  ERROR: {exc}{NC}")
+            if obs_client:
+                try: obs_client.disconnect()
+                except Exception: pass
             sys.exit(1)
 
     # ── Countdown ──────────────────────────────────────────────────────────
@@ -365,7 +326,15 @@ def run_launcher(session_name=None, obs_only=False, ctrl_only=False):
             sys.exit(1)
 
     if not obs_only:
-        ctrl_logger = ControllerLogger(ctrl_path)
+        ctrl_logger = ControllerRecorder(
+            ctrl_path,
+            sample_hz=CONTROLLER_SAMPLE_HZ,
+            axis_map=CONTROLLER_AXIS_MAP,
+            # Record every axis/button/hat, not just the four mapped ones, so
+            # a wrong CONTROLLER_AXIS_MAP can be corrected against the saved
+            # raw columns instead of costing the pilot the whole session.
+            record_extras=True,
+        )
         ctrl_logger.start(shared_epoch)
         print(f"{G}  ✓ Controller logging started ({CONTROLLER_SAMPLE_HZ} Hz){NC}")
 
@@ -392,9 +361,19 @@ def run_launcher(session_name=None, obs_only=False, ctrl_only=False):
         print(f"{G}  ✓ OBS recording stopped{NC}")
 
     if ctrl_logger:
-        ctrl_logger.stop()
+        report = ctrl_logger.stop()
         if ctrl_logger.error:
             print(f"{R}  Controller warning: {ctrl_logger.error}{NC}")
+        print(f"{G}  ✓ Controller: {report['samples']:,} rows "
+              f"({report['achieved_hz']:.1f} Hz) → {ctrl_path}{NC}")
+        # Print the per-channel verdicts HERE, while the pilot is still at
+        # the sim. A dead or one-sided channel is only cheap to fix before
+        # they get up; two of the three existing sessions contain a roll
+        # channel with half its travel missing and nothing said so.
+        print_health(report)
+        if not report["ok"]:
+            print(f"{R}  ⚠  This recording has channel problems — see above. "
+                  f"Fix the controller and re-record before analysing.{NC}")
 
     meta_path = write_sync_meta(
         str(session_dir), session_name, shared_epoch, ctrl_path)
